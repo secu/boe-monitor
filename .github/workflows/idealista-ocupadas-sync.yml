@@ -1,0 +1,57 @@
+name: InvestorMAP — Sync Semanal Viviendas Ocupadas (Granja PRO)
+
+on:
+  schedule:
+    # Todos los lunes a las 07:00 CEST (05:00 UTC)
+    - cron: '0 5 * * 1'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Modo de barrido (weekly=última semana, seed_month=último mes, full=toda España)'
+        required: true
+        default: 'weekly'
+        type: choice
+        options:
+          - weekly
+          - seed_month
+          - full
+      max_items:
+        description: 'Límite de anuncios (0 = automático: 1500 weekly / 3000 seed_month / 28000 full)'
+        required: false
+        default: '0'
+        type: string
+      locations:
+        description: 'Opcional: provincias separadas por coma (vacío = toda España)'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  sync-ocupadas:
+    name: Sync Viviendas Ocupadas (Apify -> Supabase)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Instalar dependencias
+        run: pip install requests
+
+      - name: Ejecutar sync viviendas ocupadas
+        env:
+          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          APIFY_IDEALISTA_ACTOR: ${{ vars.APIFY_IDEALISTA_ACTOR || 'igolaizola~idealista-scraper' }}
+        run: |
+          MODE="${{ github.event.inputs.mode || 'weekly' }}"
+          MAX_ITEMS="${{ github.event.inputs.max_items || '0' }}"
+          LOCATIONS="${{ github.event.inputs.locations || '' }}"
+          python sync_idealista_ocupadas.py --mode "$MODE" --max-items "$MAX_ITEMS" --locations "$LOCATIONS"
