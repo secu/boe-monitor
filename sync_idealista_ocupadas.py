@@ -41,9 +41,23 @@ APIFY_BASE = "https://api.apify.com/v2"
 BATCH_SIZE = 200
 MIN_BUDGET_USD = 0.15
 
+AGENCY_FOOTER_RE = re.compile(
+    r"(?:¡?contamos\s+con\s+una\s+amplia\s+cartera.*|disponemos\s+de\s+inmuebles\s+sin\s+posesi[oó]n.*)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+DEUDA_CREDITO_RE = re.compile(
+    r"compra\s+de\s+deuda|venta\s+de\s+deuda|deuda\s+hipotecari|deuda\s+con\s+garant[ií]a|"
+    r"cesi[oó]n\s+de\s+cr[eé]dito|cesi[oó]n\s+del\s+cr[eé]dito|compra\s+de\s+cr[eé]dito|"
+    r"venta\s+de\s+cr[eé]dito|lote\s+de\s+cr[eé]dito|adquisici[oó]n\s+de\s+(?:un\s+)?cr[eé]dito|"
+    r"transmisi[oó]n\s+de\s+cr[eé]dito|cr[eé]dito\s+impagado|cr[eé]dito\s+hipotecario|"
+    r"derecho\s+de\s+cr[eé]dito|\bnpl\b",
+    re.IGNORECASE,
+)
+
 CESION_REMATE_RE = re.compile(
-    r"cesi[oó]n\s+de\s+remate|cesi[oó]n\s+de\s+cr[eé]dito|adjudicaci[oó]n\s+judicial|"
-    r"subasta\s+judicial|en\s+subasta|compra\s+de\s+cr[eé]dito|activo\s+hipotecario|auction\s+assignment",
+    r"cesi[oó]n\s+de\s+remate|cesi[oó]n\s+del\s+remate|adjudicaci[oó]n\s+judicial|"
+    r"subasta\s+judicial|puja\s+m[ií]nima|mejor\s+postor|auction\s+assignment",
     re.IGNORECASE,
 )
 
@@ -110,7 +124,9 @@ def clean_summary(desc: str | None, max_len: int = 260) -> str | None:
 
 
 def classify_subtipo(title: str, desc: str) -> str:
-    combined = f"{title} {desc}"
+    combined = AGENCY_FOOTER_RE.sub("", f"{title} {desc}")
+    if DEUDA_CREDITO_RE.search(combined):
+        return "deuda_credito"
     if CESION_REMATE_RE.search(combined):
         return "cesion_remate"
     return "ocupada"
