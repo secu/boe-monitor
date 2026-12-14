@@ -24,10 +24,12 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import re
 import sys
 import time
+import unicodedata
 from typing import Any
 
 import requests
@@ -66,6 +68,68 @@ OCCUPANCY_CONFIRM_RE = re.compile(
     r"ocupad|okupad|sin\s+posesi[oó]n|ilegalmente|illegally|no\s+visitable|sin\s+justo\s+t[ií]tulo",
     re.IGNORECASE,
 )
+
+CADASTRAL_REF_RE = re.compile(r"\b([0-9]{7}[A-Z]{2}[0-9]{4}[A-Z][0-9]{4}[A-Z]{2})\b")
+
+
+def extract_cadastral_ref(text: str | None) -> str | None:
+    if not text:
+        return None
+    m = CADASTRAL_REF_RE.search(str(text).upper())
+    return m.group(1) if m else None
+
+
+def _norm_txt(s: Any) -> str:
+    if not s:
+        return ""
+    raw = unicodedata.normalize("NFD", str(s).lower().strip())
+    raw = "".join(c for c in raw if unicodedata.category(c) != "Mn")
+    return re.sub(r"[^a-z0-9]+", " ", raw).strip()
+
+
+def _norm_ext_ref(s: Any) -> str:
+    if not s:
+        return ""
+    r = re.sub(r"\s+", "", str(s).upper())
+    if len(r) < 5 or r in ("SINREF", "00000", "12345", "N/A", "NONE"):
+        return ""
+    return r
+
+
+def _norm_street_tokens(
+    titulo: Any,
+    direccion: Any,
+    municipio: Any,
+    distrito: Any,
+    barrio: Any,
+) -> set[str]:
+    src = str(direccion or titulo or "")
+    first_part = src.split(",")[0]
+    t = _norm_txt(first_part)
+    t = re.sub(
+        r"^(piso|casa o chalet independiente|casa o chalet|chalet pareado|chalet adosado|chalet|duplex|atico|estudio|vivienda|finca rustica|casa de pueblo|casa adosada)\s+en\s+",
+        "",
+        t,
+    )
+    t = re.sub(
+        r"\b(calle|c|carrer|avenida|av|avda|plaza|pl|placa|paseo|passeig|camino|cami|ronda|travesia|urbanizacion|urb|rambla|via|de|del|la|las|el|los|d|l|les|els|s|n|pr)\b",
+        " ",
+        t,
+    )
+    exclude: set[str] = set()
+    for g in (municipio, distrito, barrio):
+        if g:
+            exclude.update(_norm_txt(g).split())
+    return {w for w in t.split() if len(w) >= 3 and not w.isdigit() and w not in exclude}
+
+
+def _haversine_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    earth_r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lng2 - lng1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2.0 * earth_r * math.asin(min(1.0, math.sqrt(a)))
 
 
 def supabase_headers() -> dict[str, str]:
@@ -455,6 +519,7 @@ def normalize_item(raw: dict[str, Any]) -> dict[str, Any] | None:
         "nombre_contacto": nombre_contacto,
         "telefono_contacto": telefono_contacto,
         "referencia_externa": referencia_externa,
+        "referencia_catastral": extract_cadastral_ref(desc),
         "thumbnail_url": thumbnail_url,
         "imagenes": imagenes,
         "resumen_clave": clean_summary(desc, 260),
@@ -656,6 +721,246 @@ def retire_stale_records(stale_days: int) -> int:
     return 0
 
 
+def fetch_active_for_dedup() -> list[dict[str, Any]]:
+    """Descarga los campos ligeros de todos los activos para deduplicación estilo Casafari."""
+    rows: list[dict[str, Any]] = []
+    offset = 0
+    step = 1000
+    cols = (
+        "id,idealista_id,portal,url_anuncio,titulo,subtipo_operacion,"
+        "provincia,municipio,distrito,barrio,direccion_aprox,"
+        "m2,habitaciones,banos,planta,lat,lng,precio_actual,"
+        "nombre_agencia,referencia_externa,referencia_catastral,"
+        "thumbnail_url,telefono_contacto,fuentes_adicionales,first_seen_at"
+    )
+    while True:
+        resp = requests.get(
+            f"{SUPABASE_URL}/rest/v1/granja_ocupadas",
+            headers={**supabase_headers(), "Range-Unit": "items", "Range": f"{offset}-{offset + step - 1}"},
+            params={"select": cols, "estado": "eq.activa"},
+            timeout=30,
+        )
+        if resp.status_code == 416:
+            break
+        resp.raise_for_status()
+        batch = resp.json()
+        if not batch:
+            break
+        rows.extend(batch)
+        if len(batch) < step:
+            break
+        offset += step
+    return rows
+
+
+def deduplicate_active_listings(dry_run: bool = False) -> tuple[int, int]:
+    """
+    Deduplicación inteligente estilo Casafari sobre anuncios activos en Supabase:
+      - Regla 1 (100% precisión): misma referencia_externa normalizada (>=5 chars) en el mismo municipio
+        con m2 <= ±3 y sin conflicto de planta.
+      - Regla 2 (física + calle + GPS): mismo municipio, m2 <= ±1, mismas habitaciones/baños,
+        sin conflicto de planta ni de referencias distintas de la misma agencia, distancia <= 130 m,
+        precio dentro de ±15 % y token de calle compartido (excluyendo barrio/distrito/municipio).
+    Conserva activo el anuncio con mejor precio (desempate: foto, teléfono, más antiguo),
+    adjunta los anuncios alternativos en `fuentes_adicionales` y marca los duplicados como 'retirada'.
+    """
+    rows = fetch_active_for_dedup()
+    if len(rows) < 2:
+        return 0, 0
+
+    for x in rows:
+        x["_geo"] = (_norm_txt(x.get("provincia")), _norm_txt(x.get("municipio")))
+        x["_ref"] = _norm_ext_ref(x.get("referencia_externa"))
+        x["_ag"] = _norm_txt(x.get("nombre_agencia"))
+        x["_st"] = _norm_street_tokens(
+            x.get("titulo"),
+            x.get("direccion_aprox"),
+            x.get("municipio"),
+            x.get("distrito"),
+            x.get("barrio"),
+        )
+        x["_plt"] = _norm_txt(x.get("planta"))
+
+    parent = {x["id"]: x["id"] for x in rows}
+    members = {x["id"]: [x] for x in rows}
+
+    def find(uid: str) -> str:
+        while parent[uid] != uid:
+            parent[uid] = parent[parent[uid]]
+            uid = parent[uid]
+        return uid
+
+    def can_union(ra: str, rb: str) -> bool:
+        for a in members[ra]:
+            for b in members[rb]:
+                if a["_plt"] and b["_plt"] and a["_plt"] != b["_plt"]:
+                    return False
+                if a["_ag"] and a["_ag"] == b["_ag"] and a["_ref"] and b["_ref"] and a["_ref"] != b["_ref"]:
+                    return False
+        return True
+
+    def try_union(a_id: str, b_id: str) -> None:
+        ra, rb = find(a_id), find(b_id)
+        if ra == rb or not can_union(ra, rb):
+            return
+        parent[rb] = ra
+        members[ra].extend(members[rb])
+        del members[rb]
+
+    by_geo: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for x in rows:
+        by_geo.setdefault(x["_geo"], []).append(x)
+
+    for grp in by_geo.values():
+        n = len(grp)
+        if n < 2:
+            continue
+        for i in range(n):
+            a = grp[i]
+            for j in range(i + 1, n):
+                b = grp[j]
+                if a["_plt"] and b["_plt"] and a["_plt"] != b["_plt"]:
+                    continue
+
+                # Regla 1: misma referencia externa exacta
+                if a["_ref"] and b["_ref"] and a["_ref"] == b["_ref"]:
+                    if a.get("m2") and b.get("m2") and abs(int(a["m2"]) - int(b["m2"])) > 3:
+                        continue
+                    try_union(a["id"], b["id"])
+                    continue
+
+                # Regla 2: coincidencia física + GPS + token real de calle
+                if not (a.get("m2") and b.get("m2") and a.get("lat") is not None and b.get("lat") is not None):
+                    continue
+                if abs(int(a["m2"]) - int(b["m2"])) > 1:
+                    continue
+                if (a.get("habitaciones") or -1) != (b.get("habitaciones") or -1):
+                    continue
+                if a.get("banos") is not None and b.get("banos") is not None and a["banos"] != b["banos"]:
+                    continue
+                pa, pb = int(a["precio_actual"]), int(b["precio_actual"])
+                if abs(pa - pb) / max(pa, pb) > 0.15:
+                    continue
+                same_ag = bool(a["_ag"] and a["_ag"] == b["_ag"])
+                if same_ag and a["_ref"] and b["_ref"] and a["_ref"] != b["_ref"]:
+                    continue
+                if _haversine_m(float(a["lat"]), float(a["lng"]), float(b["lat"]), float(b["lng"])) > 130.0:
+                    continue
+                if not (a["_st"] & b["_st"]):
+                    continue
+                if not same_ag:
+                    if a.get("subtipo_operacion") == b.get("subtipo_operacion"):
+                        try_union(a["id"], b["id"])
+                else:
+                    if int(a["m2"]) == int(b["m2"]):
+                        try_union(a["id"], b["id"])
+
+    clusters = [c for c in members.values() if len(c) > 1]
+    if not clusters:
+        return 0, 0
+
+    now_iso = now_utc_iso()
+    merged_clusters = 0
+    retired_dups = 0
+
+    for cluster in clusters:
+        ordered = sorted(
+            cluster,
+            key=lambda x: (
+                int(x["precio_actual"]),
+                0 if x.get("thumbnail_url") else 1,
+                0 if x.get("telefono_contacto") else 1,
+                str(x.get("first_seen_at") or ""),
+            ),
+        )
+        primary = ordered[0]
+        dups = ordered[1:]
+
+        # Construir lista única de fuentes adicionales (conservando las previas si ya había)
+        sources_by_url: dict[str, dict[str, Any]] = {}
+        for prev_src in primary.get("fuentes_adicionales") or []:
+            if isinstance(prev_src, dict) and prev_src.get("url"):
+                sources_by_url[str(prev_src["url"])] = prev_src
+
+        best_thumb = primary.get("thumbnail_url")
+        best_phone = primary.get("telefono_contacto")
+        best_ref = primary.get("referencia_externa")
+        best_cat = primary.get("referencia_catastral")
+
+        for dup in dups:
+            if not best_thumb and dup.get("thumbnail_url"):
+                best_thumb = dup["thumbnail_url"]
+            if not best_phone and dup.get("telefono_contacto"):
+                best_phone = dup["telefono_contacto"]
+            if not best_ref and dup.get("referencia_externa"):
+                best_ref = dup["referencia_externa"]
+            if not best_cat and dup.get("referencia_catastral"):
+                best_cat = dup["referencia_catastral"]
+
+            dup_url = str(dup.get("url_anuncio") or "").strip()
+            if dup_url and dup_url != str(primary.get("url_anuncio") or "").strip():
+                sources_by_url[dup_url] = {
+                    "portal": dup.get("portal") or "idealista",
+                    "url": dup_url,
+                    "price": int(dup["precio_actual"]),
+                    "agency": dup.get("nombre_agencia") or "Particular",
+                    "id": dup.get("idealista_id"),
+                }
+            for nested in dup.get("fuentes_adicionales") or []:
+                if isinstance(nested, dict) and nested.get("url"):
+                    nurl = str(nested["url"]).strip()
+                    if nurl != str(primary.get("url_anuncio") or "").strip():
+                        sources_by_url[nurl] = nested
+
+        merged_sources = sorted(
+            sources_by_url.values(),
+            key=lambda s: int(s.get("price") or 999999999),
+        )[:10]
+
+        if dry_run:
+            merged_clusters += 1
+            retired_dups += len(dups)
+            continue
+
+        patch_primary: dict[str, Any] = {
+            "fuentes_adicionales": merged_sources,
+            "updated_at": now_iso,
+        }
+        if best_thumb and not primary.get("thumbnail_url"):
+            patch_primary["thumbnail_url"] = best_thumb
+        if best_phone and not primary.get("telefono_contacto"):
+            patch_primary["telefono_contacto"] = best_phone
+        if best_ref and not primary.get("referencia_externa"):
+            patch_primary["referencia_externa"] = best_ref
+        if best_cat and not primary.get("referencia_catastral"):
+            patch_primary["referencia_catastral"] = best_cat
+
+        rp = requests.patch(
+            f"{SUPABASE_URL}/rest/v1/granja_ocupadas",
+            headers={**supabase_headers(), "Prefer": "return=minimal"},
+            params={"id": f"eq.{primary['id']}"},
+            json=patch_primary,
+            timeout=25,
+        )
+        if not rp.ok:
+            print(f"[DEDUP][WARN] Error actualizando maestro {primary['id']}: HTTP {rp.status_code}")
+            continue
+
+        dup_ids = [d["id"] for d in dups]
+        rd = requests.patch(
+            f"{SUPABASE_URL}/rest/v1/granja_ocupadas",
+            headers={**supabase_headers(), "Prefer": "return=minimal"},
+            params={"id": f"in.({','.join(dup_ids)})"},
+            json={"estado": "retirada", "updated_at": now_iso},
+            timeout=25,
+        )
+        if rd.ok:
+            merged_clusters += 1
+            retired_dups += len(dup_ids)
+
+    return merged_clusters, retired_dups
+
+
 def log_run(
     mode: str,
     actor_id: str,
@@ -707,6 +1012,7 @@ def main() -> None:
     parser.add_argument("--max-items", type=int, default=0, help="Límite máximo de resultados (0 = automático por modo)")
     parser.add_argument("--locations", default="", help="Opcional: lista separada por comas (ej. 'Barcelona,Madrid')")
     parser.add_argument("--stale-days", type=int, default=90, help="Retirar anuncios sin actualizar tras N días (0 = off)")
+    parser.add_argument("--dedup-only", action="store_true", help="Solo ejecuta deduplicación Casafari en Supabase (coste $0)")
     parser.add_argument("--dry-run", action="store_true", help="No escribe en Supabase; solo muestra resumen")
     args = parser.parse_args()
 
@@ -716,6 +1022,14 @@ def main() -> None:
 
     started_at = now_utc_iso()
     t0 = time.time()
+
+    if args.dedup_only:
+        if not SUPABASE_KEY:
+            print("[ERROR] Falta SUPABASE_SERVICE_KEY en variables de entorno.")
+            sys.exit(1)
+        clusters, dups = deduplicate_active_listings(dry_run=args.dry_run)
+        print(f"[DEDUP] Clusters fusionados: {clusters} | Anuncios duplicados retirados: {dups} (dry_run={args.dry_run})")
+        return
 
     print("=" * 64)
     print(f"  InvestorMAP Granja — Sync Ocupadas Idealista")
@@ -781,16 +1095,23 @@ def main() -> None:
     else:
         print("[SUPABASE] Sin filas válidas para sincronizar.")
 
-    # 5. Limpieza de retiradas
-    retiradas = 0
+    # 5. Deduplicación inteligente estilo Casafari (misma vivienda en varias agencias/portales)
+    dedup_clusters, dedup_retired = deduplicate_active_listings(dry_run=False)
+    if dedup_clusters:
+        print(f"[DEDUP] Fusionados {dedup_clusters} grupos ({dedup_retired} anuncios duplicados consolidados en fuentes_adicionales)")
+
+    # 6. Limpieza de retiradas
+    retiradas = dedup_retired
     if args.mode == "full" and not locations:
         seen_ids = {r["idealista_id"] for r in rows_to_upsert}
-        retiradas = retire_missing_on_full(seen_ids, existing_map)
-        print(f"[CLEANUP] Retiradas detectadas en full sync: {retiradas}")
+        full_retired = retire_missing_on_full(seen_ids, existing_map)
+        retiradas += full_retired
+        print(f"[CLEANUP] Retiradas detectadas en full sync: {full_retired}")
     elif args.stale_days > 0:
-        retiradas = retire_stale_records(args.stale_days)
-        if retiradas:
-            print(f"[CLEANUP] Retiradas por antigüedad (>{args.stale_days}d): {retiradas}")
+        stale_retired = retire_stale_records(args.stale_days)
+        retiradas += stale_retired
+        if stale_retired:
+            print(f"[CLEANUP] Retiradas por antigüedad (>{args.stale_days}d): {stale_retired}")
 
     dur = time.time() - t0
     log_run(
@@ -805,7 +1126,7 @@ def main() -> None:
         coste_usd=cost_usd,
         duracion_seg=dur,
         started_at=started_at,
-        notas=f"run_id={run_id}",
+        notas=f"run_id={run_id} | dedup_groups={dedup_clusters}",
     )
 
     print("=" * 64)
