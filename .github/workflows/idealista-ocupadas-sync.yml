@@ -1,22 +1,25 @@
-name: InvestorMAP — Sync Semanal Viviendas Ocupadas (Granja PRO)
+name: InvestorMAP — Sync Diario Viviendas Ocupadas (Granja PRO)
 
 on:
   schedule:
-    # Todos los lunes a las 07:00 CEST (05:00 UTC)
-    - cron: '0 5 * * 1'
+    # Diario a las 07:00 CEST (05:00 UTC): nuevas entradas últimas 48h
+    - cron: '0 5 * * *'
+    # Días 1 y 15 a las 07:30 CEST (05:30 UTC): refresco último mes para detectar bajadas de precio
+    - cron: '30 5 1,15 * *'
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Modo de barrido (weekly=última semana, seed_month=último mes, full=toda España)'
+        description: 'Modo de barrido (daily=48h, weekly=7d, seed_month=30d bajadas, full=toda España)'
         required: true
-        default: 'weekly'
+        default: 'daily'
         type: choice
         options:
+          - daily
           - weekly
           - seed_month
           - full
       max_items:
-        description: 'Límite de anuncios (0 = automático: 1500 weekly / 3000 seed_month / 28000 full)'
+        description: 'Límite de anuncios (0 = automático: 500 daily / 1500 weekly / 3000 seed_month / 28000 full)'
         required: false
         default: '0'
         type: string
@@ -51,7 +54,15 @@ jobs:
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           APIFY_IDEALISTA_ACTOR: ${{ vars.APIFY_IDEALISTA_ACTOR || 'igolaizola~idealista-scraper' }}
         run: |
-          MODE="${{ github.event.inputs.mode || 'weekly' }}"
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            if [ "${{ github.event.schedule }}" = "30 5 1,15 * *" ]; then
+              MODE="seed_month"
+            else
+              MODE="daily"
+            fi
+          else
+            MODE="${{ github.event.inputs.mode || 'daily' }}"
+          fi
           MAX_ITEMS="${{ github.event.inputs.max_items || '0' }}"
           LOCATIONS="${{ github.event.inputs.locations || '' }}"
           python sync_idealista_ocupadas.py --mode "$MODE" --max-items "$MAX_ITEMS" --locations "$LOCATIONS"

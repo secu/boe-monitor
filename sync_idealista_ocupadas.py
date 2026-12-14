@@ -4,9 +4,10 @@ Sincroniza viviendas ocupadas ilegalmente / sin posesión desde Apify (Idealista
 hacia Supabase (`public.granja_ocupadas`), optimizado para coste mínimo.
 
 Modos de ejecución:
-  python sync_idealista_ocupadas.py --mode weekly      -> Novedades última semana toda España (Lunes 07:00, ~$0.30/sem)
-  python sync_idealista_ocupadas.py --mode seed_month  -> Carga inicial último mes toda España (~$1.50-$2.50, 1 sola vez)
-  python sync_idealista_ocupadas.py --mode full        -> Barrido completo toda España + limpieza de retiradas (bimestral)
+  python sync_idealista_ocupadas.py --mode daily       -> Novedades últimas 48h toda España (Diario 07:00, ~$0.07/día)
+  python sync_idealista_ocupadas.py --mode weekly      -> Novedades última semana toda España
+  python sync_idealista_ocupadas.py --mode seed_month  -> Refresco último mes toda España (días 1 y 15, detecta bajadas)
+  python sync_idealista_ocupadas.py --mode full        -> Barrido completo toda España + limpieza de retiradas
 
 Variables de entorno requeridas:
   APIFY_TOKEN            Token personal de Apify
@@ -171,7 +172,7 @@ def build_actor_payload(
     loc_list = [x.strip() for x in (locations or []) if x.strip()]
 
     if "blackfalcondata" in actor_id:
-        pub_map = {"weekly": "lastWeek", "seed_month": "lastMonth", "full": None}
+        pub_map = {"daily": "last48Hours", "weekly": "lastWeek", "seed_month": "lastMonth", "full": None}
         payload: dict[str, Any] = {
             "country": "ES",
             "operation": "sale",
@@ -187,7 +188,7 @@ def build_actor_payload(
         return payload
 
     if "memo23" in actor_id:
-        pub_map = {"weekly": "W", "seed_month": "M", "full": ""}
+        pub_map = {"daily": "Y", "weekly": "W", "seed_month": "M", "full": ""}
         payload = {
             "country": "es",
             "language": "es",
@@ -210,7 +211,8 @@ def build_actor_payload(
         return payload
 
     # Default: igolaizola~idealista-scraper (más rápido, 100 % español nativo, sin límite paginación)
-    pub_map = {"weekly": "W", "seed_month": "M", "full": ""}
+    # Nota Idealista venta: "Y" = Últimas 48 horas (ventana más corta para compraventa)
+    pub_map = {"daily": "Y", "weekly": "W", "seed_month": "M", "full": ""}
     payload = {
         "country": "es",
         "operation": "sale",
@@ -697,9 +699,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Sync viviendas ocupadas Idealista -> Supabase")
     parser.add_argument(
         "--mode",
-        choices=["weekly", "seed_month", "full"],
-        default="weekly",
-        help="weekly=última semana (defecto), seed_month=último mes (carga inicial 0€), full=barrido total + limpieza",
+        choices=["daily", "weekly", "seed_month", "full"],
+        default="daily",
+        help="daily=últimas 48h (defecto), weekly=última semana, seed_month=último mes (refresco bajadas), full=barrido total",
     )
     parser.add_argument("--actor", default=DEFAULT_ACTOR, help="Actor ID de Apify")
     parser.add_argument("--max-items", type=int, default=0, help="Límite máximo de resultados (0 = automático por modo)")
@@ -708,7 +710,7 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="No escribe en Supabase; solo muestra resumen")
     args = parser.parse_args()
 
-    default_max = {"weekly": 1500, "seed_month": 3000, "full": 28000}[args.mode]
+    default_max = {"daily": 500, "weekly": 1500, "seed_month": 3000, "full": 28000}[args.mode]
     max_items = args.max_items if args.max_items > 0 else default_max
     locations = [x.strip() for x in args.locations.split(",") if x.strip()] if args.locations else None
 
