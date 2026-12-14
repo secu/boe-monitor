@@ -332,14 +332,57 @@ def normalize_item(raw: dict[str, Any]) -> dict[str, Any] | None:
     desc = str(raw.get("description") or "").strip()
     subtipo = classify_subtipo(titulo, desc)
 
-    # Anunciante (RGPD-safe: nunca guardar teléfonos ni nombres de particulares)
+    # Anunciante y datos de contacto (servicer/agencia y particulares)
     contact = raw.get("contactInfo") or {}
     raw_user_type = str(contact.get("userType") or raw.get("contactType") or "professional").lower()
     tipo_anunciante = "particular" if raw_user_type in ("private", "particular") else "profesional"
+
     nombre_agencia = None
     if tipo_anunciante == "profesional":
         ag = str(contact.get("commercialName") or raw.get("agencyName") or "").strip()
         nombre_agencia = ag[:120] if ag else None
+
+    nombre_contacto = str(contact.get("contactName") or raw.get("contactName") or "").strip()[:100] or None
+
+    phone_obj = contact.get("phone1") or {}
+    raw_phone = (
+        phone_obj.get("formattedPhone")
+        or phone_obj.get("phoneNumberForMobileDialing")
+        or phone_obj.get("phoneNumber")
+        or raw.get("contactPhoneFormatted")
+        or raw.get("contactPhone")
+        or ""
+    )
+    telefono_contacto = str(raw_phone).strip()[:40] or None
+
+    referencia_externa = str(raw.get("externalReference") or "").strip()[:80] or None
+
+    # Galería de imágenes (máx. 12 URLs limpias)
+    raw_images = (raw.get("multimedia") or {}).get("images") or raw.get("photos") or []
+    imagenes: list[dict[str, str]] = []
+    seen_img_urls: set[str] = set()
+    if isinstance(raw_images, list):
+        for img in raw_images:
+            if isinstance(img, dict):
+                iurl = str(img.get("url") or "").strip()
+                itag = str(img.get("tag") or "photo").strip()[:40]
+            elif isinstance(img, str):
+                iurl = img.strip()
+                itag = "photo"
+            else:
+                continue
+            if iurl and iurl.startswith("http") and iurl not in seen_img_urls:
+                seen_img_urls.add(iurl)
+                imagenes.append({"url": iurl, "tag": itag})
+                if len(imagenes) >= 12:
+                    break
+
+    thumbnail_url = str(raw.get("thumbnail") or "").strip()
+    if not thumbnail_url.startswith("http"):
+        thumbnail_url = imagenes[0]["url"] if imagenes else None
+    elif thumbnail_url and thumbnail_url not in seen_img_urls:
+        imagenes.insert(0, {"url": thumbnail_url, "tag": "cover"})
+        imagenes = imagenes[:12]
 
     # Bajada reportada directamente por Idealista
     drop_info = price_info.get("priceDropInfo") or {}
@@ -391,7 +434,13 @@ def normalize_item(raw: dict[str, Any]) -> dict[str, Any] | None:
         "estado_conservacion": str(raw.get("status") or "").strip()[:30] or None,
         "tipo_anunciante": tipo_anunciante,
         "nombre_agencia": nombre_agencia,
+        "nombre_contacto": nombre_contacto,
+        "telefono_contacto": telefono_contacto,
+        "referencia_externa": referencia_externa,
+        "thumbnail_url": thumbnail_url,
+        "imagenes": imagenes,
         "resumen_clave": clean_summary(desc, 260),
+        "descripcion_completa": desc[:6000] if desc else None,
     }
 
 
