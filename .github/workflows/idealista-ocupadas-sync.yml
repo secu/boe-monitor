@@ -2,10 +2,10 @@ name: InvestorMAP — Sync Diario Viviendas Ocupadas (Granja PRO)
 
 on:
   schedule:
-    # Diario a las 07:00 CEST (05:00 UTC): nuevas entradas últimas 48h
-    - cron: '0 5 * * *'
-    # Días 1 y 15 a las 07:30 CEST (05:30 UTC): refresco último mes para detectar bajadas de precio
-    - cron: '30 5 1,15 * *'
+    # Diario a las 05:17 UTC (06:17 CET / 07:17 CEST) — minuto impar para evitar saturación :00 de GitHub
+    - cron: '17 5 * * *'
+    # Días 1 y 15 a las 05:43 UTC (06:43 CET / 07:43 CEST): refresco último mes para detectar bajadas de precio
+    - cron: '43 5 1,15 * *'
   workflow_dispatch:
     inputs:
       mode:
@@ -55,7 +55,7 @@ jobs:
           APIFY_IDEALISTA_ACTOR: ${{ vars.APIFY_IDEALISTA_ACTOR || 'igolaizola~idealista-scraper' }}
         run: |
           if [ "${{ github.event_name }}" = "schedule" ]; then
-            if [ "${{ github.event.schedule }}" = "30 5 1,15 * *" ]; then
+            if [ "${{ github.event.schedule }}" = "43 5 1,15 * *" ]; then
               MODE="seed_month"
             else
               MODE="daily"

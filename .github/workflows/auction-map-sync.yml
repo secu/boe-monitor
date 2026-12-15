@@ -2,10 +2,10 @@ name: InvestorMAP — Sync Subastas al Mapa
 
 on:
   schedule:
-    # Modo ACTIVAS (Celebrándose): cada día a las 07:00 CEST (05:00 UTC)
-    - cron: '0 5 * * *'
-    # Modo PRÓXIMAS (Próxima apertura): cada día a las 21:00 CEST (19:00 UTC)
-    - cron: '0 19 * * *'
+    # Modo ACTIVAS (Celebrándose): cada día a las 05:13 UTC (minuto impar anti-saturación GitHub)
+    - cron: '13 5 * * *'
+    # Modo PRÓXIMAS (Próxima apertura): cada día a las 19:23 UTC (minuto impar anti-saturación GitHub)
+    - cron: '23 19 * * *'
   workflow_dispatch:  # Permite lanzarlo manualmente (sin modo = ambas)
 
 jobs:
@@ -13,8 +13,8 @@ jobs:
     name: Sync Activas (07:00 CEST)
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # Solo corre en el cron de las 05:00 UTC o si se lanza manualmente
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 5 * * *'
+    # Solo corre en el cron de las 05:13 UTC o si se lanza manualmente
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '13 5 * * *'
 
     steps:
       - name: Checkout repositorio
@@ -39,8 +39,8 @@ jobs:
     name: Sync Próximas (21:00 CEST)
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # Solo corre en el cron de las 19:00 UTC
-    if: github.event.schedule == '0 19 * * *'
+    # Solo corre en el cron de las 19:23 UTC
+    if: github.event.schedule == '23 19 * * *'
 
     steps:
       - name: Checkout repositorio
