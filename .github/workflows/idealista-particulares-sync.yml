@@ -1,0 +1,53 @@
+name: InvestorMAP Agencias — Sync Particulares (FSBO)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Ventana de barrido (daily=48h, weekly=7d, seed_month=30d)'
+        required: true
+        default: 'daily'
+        type: choice
+        options:
+          - daily
+          - weekly
+          - seed_month
+      locations:
+        description: 'Provincias/ciudades separadas por coma'
+        required: false
+        default: 'Madrid,Barcelona,Valencia,Málaga'
+        type: string
+      max_per_location:
+        description: 'Máx. particulares por zona (0 = automático: 60 daily / 150 weekly / 300 seed_month)'
+        required: false
+        default: '0'
+        type: string
+
+jobs:
+  sync-particulares:
+    name: Sync Particulares Idealista -> Supabase (Agencias)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Instalar dependencias
+        run: pip install requests
+
+      - name: Ejecutar sync particulares
+        env:
+          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: |
+          MODE="${{ github.event.inputs.mode || 'daily' }}"
+          LOCATIONS="${{ github.event.inputs.locations || 'Madrid,Barcelona,Valencia,Málaga' }}"
+          MAX_PER_LOC="${{ github.event.inputs.max_per_location || '0' }}"
+          python sync_idealista_particulares.py --mode "$MODE" --locations "$LOCATIONS" --max-per-location "$MAX_PER_LOC"
