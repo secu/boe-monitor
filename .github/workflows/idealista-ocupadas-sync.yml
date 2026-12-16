@@ -1,11 +1,8 @@
 name: InvestorMAP — Sync Diario Viviendas Ocupadas (Granja PRO)
 
 on:
-  schedule:
-    # Diario a las 05:17 UTC (06:17 CET / 07:17 CEST) — minuto impar para evitar saturación :00 de GitHub
-    - cron: '17 5 * * *'
-    # Días 1 y 15 a las 05:43 UTC (06:43 CET / 07:43 CEST): refresco último mes para detectar bajadas de precio
-    - cron: '43 5 1,15 * *'
+  # Programación puntual gestionada desde Supabase pg_cron (07:00 CET diario + 07:35 días 1 y 15)
+  # vía Edge Function trigger-ocupadas-sync -> workflow_dispatch (arranca en <10 s sin los retrasos de GitHub schedule).
   workflow_dispatch:
     inputs:
       mode:
@@ -54,15 +51,7 @@ jobs:
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           APIFY_IDEALISTA_ACTOR: ${{ vars.APIFY_IDEALISTA_ACTOR || 'igolaizola~idealista-scraper' }}
         run: |
-          if [ "${{ github.event_name }}" = "schedule" ]; then
-            if [ "${{ github.event.schedule }}" = "43 5 1,15 * *" ]; then
-              MODE="seed_month"
-            else
-              MODE="daily"
-            fi
-          else
-            MODE="${{ github.event.inputs.mode || 'daily' }}"
-          fi
+          MODE="${{ github.event.inputs.mode || 'daily' }}"
           MAX_ITEMS="${{ github.event.inputs.max_items || '0' }}"
           LOCATIONS="${{ github.event.inputs.locations || '' }}"
           python sync_idealista_ocupadas.py --mode "$MODE" --max-items "$MAX_ITEMS" --locations "$LOCATIONS"
