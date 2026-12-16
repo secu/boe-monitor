@@ -46,6 +46,11 @@ ABSTENERSE_RE = re.compile(
     re.IGNORECASE,
 )
 
+URGENCIA_RE = re.compile(
+    r"\b(urge|urgente|rebajad[oa]?|negociable|escucho\s+ofertas|acepto\s+ofertas|herencia|traslado|divorcio|bajada\s+de\s+precio)\b",
+    re.IGNORECASE,
+)
+
 
 def supabase_headers() -> dict[str, str]:
     return {
@@ -248,7 +253,11 @@ def normalize_private_item(raw: dict[str, Any]) -> dict[str, Any] | None:
     titulo = address or suggested_title or f"Vivienda en {municipio}"
 
     desc = str(raw.get("description") or "").strip()
-    abstenerse = bool(ABSTENERSE_RE.search(f"{titulo} {desc}"))
+    combined_txt = f"{titulo} {desc}"
+    abstenerse = bool(ABSTENERSE_RE.search(combined_txt))
+    urg_match = URGENCIA_RE.search(combined_txt)
+    urgente_motivado = bool(urg_match)
+    motivo_urgencia = urg_match.group(1).strip().capitalize() if urg_match else None
 
     nombre_contacto = str(contact.get("contactName") or raw.get("contactName") or "").strip()[:100] or None
     phone_obj = contact.get("phone1") or {}
@@ -340,6 +349,8 @@ def normalize_private_item(raw: dict[str, Any]) -> dict[str, Any] | None:
         "telefono_contacto": telefono_contacto,
         "telefono_norm": telefono_norm,
         "abstenerse_agencias": abstenerse,
+        "urgente_motivado": urgente_motivado,
+        "motivo_urgencia": motivo_urgencia,
         "total_anuncios_portal": total_ads_portal,
         "thumbnail_url": thumb,
         "imagenes": imagenes,
