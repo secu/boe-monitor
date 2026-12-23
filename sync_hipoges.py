@@ -61,6 +61,15 @@ RE_TOTAL = re.compile(r"([\d.]+)\s+(?:pisos|casas|locales|naves|terrenos|inmuebl
 RE_PLANTA = re.compile(r"Planta\s+(\S{1,12})\s+Planta\b")
 RE_CEE = re.compile(r"\b(Exento|En trámite|[A-G])\s+CEE\b")
 RE_CATASTRO = re.compile(r"(?<![0-9A-Z])(?:\d{7}[A-Z]{2}\d{4}[A-Z]|\d{5}[A-Z]\d{8})\d{4}[A-Z]{2}")
+RE_DET_M2 = re.compile(r"(\d{1,3}(?:\.\d{3})+|\d+)(?:,\d+)?\s*(?:\|\s*)?Metros cuadrados", re.I)
+RE_DET_HAB = re.compile(r"(\d+)\s*(?:\|\s*)?Habitaciones", re.I)
+RE_DET_BANO = re.compile(r"(\d+)\s*(?:\|\s*)?Baños", re.I)
+RE_DET_TIPO = re.compile(r"Tipo de propiedad\s*\|\s*([^|]{2,60})", re.I)
+RE_META_M2 = re.compile(r"de\s+(\d{1,3}(?:\.\d{3})+|\d+)\s*m²", re.I)
+RE_DISCARD_TYPE = re.compile(
+    r"^(?:trastero|garaje|plaza\s+de\s+garaje|aparcamiento|parking|amarre|bodega|cuarto\s+trastero)\b",
+    re.I,
+)
 VIAS = re.compile(
     r"^(calle|c/|cl|avenida|av|avda|plaza|paseo|carretera|camino|urbanizaci[oó]n|lugar|pasaje|"
     r"ca[nñ]ada|partida|pol[ií]gono|paraje|r[uú]a|ronda|traves[ií]a|barrio|barriada|carrer|"
@@ -278,6 +287,19 @@ class Web:
                 raise Bloqueo(f"Imperva/Incapsula bloqueó {ruta}")
             return r.status_code, r.text
         return 500, None
+
+    def descargar_sitemap(self) -> list[str]:
+        if self.reglas is None:
+            self.cargar_robots()
+        r = self._get(BASE + "/activo_es_sitemap.xml")
+        if r.status_code in (401, 403, 429):
+            raise Bloqueo(f"activo_es_sitemap.xml devolvió HTTP {r.status_code}")
+        if r.status_code != 200:
+            raise FalloRed(f"activo_es_sitemap.xml devolvió HTTP {r.status_code}")
+        if "Incapsula incident" in r.text or "Request unsuccessful" in r.text:
+            raise Bloqueo("Imperva/Incapsula bloqueó activo_es_sitemap.xml")
+        refs = [m.group(1).upper() for m in RE_REF.finditer(r.text)]
+        return list(dict.fromkeys(refs))
 
 
 # ── Parsers HTML de Hipoges ──────────────────────────────────────────────────
@@ -517,6 +539,166 @@ def leer_ficha(texto: str, ref: str) -> dict[str, Any]:
             and not re.search(r"100\s*%\s*(?:de la propiedad|del? (?:pleno )?dominio)", b)
         ),
     }
+
+
+def classify_standalone_type(
+    tipo_prop: str, titulo: str, allowed_groups: set[str]
+) -> tuple[str, str, str] | None:
+    """Clasifica una ficha individual leída desde el sitemap; devuelve None si se descarta."""
+    cand = f"{tipo_prop} {titulo}".strip().lower()
+    if RE_DISCARD_TYPE.search(tipo_prop.strip()) or RE_DISCARD_TYPE.search(titulo.strip()):
+        return None
+    if any(k in cand for k in ("nave ", "industrial", "almacén industrial", "almacen industrial", "polígono industrial")):
+        return ("nave", "nave", "nave") if "naves" in allowed_groups else None
+    if any(
+        k in cand
+        for k in (
+            "suelo ",
+            "terreno",
+            "solar",
+            "parcela",
+            "finca r",
+            "finca u",
+            "rústic",
+            "rustic",
+            "urbanizable",
+        )
+    ):
+        if "suelo" not in allowed_groups:
+            return None
+        es_rust = any(k in cand for k in ("rústic", "rustic", "finca r", "suelo r", "terreno r"))
+        return ("suelo rústico" if es_rust else "suelo urbano", "finca", "finca")
+    if any(k in cand for k in ("local", "oficina", "comercial", "despacho", "hotel", "edificio")):
+        if "locales" not in allowed_groups:
+            return None
+        if "oficina" in cand or "despacho" in cand:
+            return ("oficina", "local", "oficina")
+        if "edificio" in cand:
+            return ("edificio", "otro", "edificio")
+        return ("local", "local", "local")
+    if any(
+        k in cand
+        for k in (
+            "piso",
+            "vivienda",
+            "casa",
+            "chalet",
+            "adosad",
+            "paread",
+            "dúplex",
+            "duplex",
+            "ático",
+            "atico",
+            "estudio",
+            "apartamento",
+            "unifamiliar",
+            "loft",
+            "villa",
+        )
+    ):
+        if "viviendas" not in allowed_groups:
+            return None
+        if any(k in cand for k in ("chalet", "casa", "adosad", "paread", "unifamiliar", "villa")):
+            tip = "chalet"
+        elif "dúplex" in cand or "duplex" in cand:
+            tip = "duplex"
+        elif "ático" in cand or "atico" in cand:
+            tip = "penthouse"
+        elif "estudio" in cand:
+            tip = "studio"
+        else:
+            tip = "flat"
+        return ("vivienda", "vivienda", tip)
+    return None
+
+
+def parse_standalone_detail(
+    html_text: str, ref: str, allowed_groups: set[str]
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str]:
+    """
+    Parsea una ficha `/es/detail/{ref}` obtenida desde el sitemap sin pasar por el listado.
+    Devuelve (ficha_dict, detail_dict, reason). Si ficha_dict es None, el activo se descarta.
+    """
+    sopa = BeautifulSoup(html_text, "html.parser")
+    page_title = re.sub(r"\s+", " ", (sopa.title.get_text(" ", strip=True) if sopa.title else ""))
+    meta_tag = sopa.find("meta", attrs={"name": "description"})
+    meta_desc = str(meta_tag.get("content", "")) if meta_tag else ""
+    h1_el = sopa.find("h1")
+    h1_text = re.sub(r"\s+", " ", h1_el.get_text(" ", strip=True)) if h1_el else ""
+
+    for x in sopa(["script", "style", "noscript", "footer", "nav", "header"]):
+        x.decompose()
+
+    pipe_text = re.sub(r"\s+", " ", sopa.get_text(" | ", strip=True))
+    corte_rel = pipe_text.find("También puede interesarte")
+    if corte_rel > 0:
+        pipe_text = pipe_text[:corte_rel]
+
+    idx_desc = pipe_text.find("Descripción")
+    head_block = pipe_text[:idx_desc] if idx_desc > 0 else pipe_text[:1200]
+    head_low = head_block.lower()
+
+    es_cdr = "cesión de remate" in head_low or "cesion de remate" in head_low or "valoración cdr" in head_low
+    es_subasta_titulo = "en subasta" in page_title.lower() or "en subasta" in meta_desc.lower()
+    if es_subasta_titulo and not es_cdr:
+        return None, None, "subasta_descartada"
+
+    m_tipo = RE_DET_TIPO.search(pipe_text)
+    tipo_prop = m_tipo.group(1).strip() if m_tipo else ""
+    titulo = h1_text or page_title.replace(" - Hipoges", "").strip()
+    if not titulo:
+        return None, None, "sin_titulo"
+
+    clasif = classify_standalone_type(tipo_prop, titulo, allowed_groups)
+    if clasif is None:
+        return None, None, f"tipo_descartado:{tipo_prop or titulo[:30]}"
+    clase_legible, categoria_bien, tipologia = clasif
+
+    precios = [entero(p) for p in RE_PRECIO.findall(head_block)]
+    if not precios:
+        precios = [entero(p) for p in RE_PRECIO.findall(meta_desc)]
+    precios = [p for p in precios if p > 0]
+    if not precios:
+        return None, None, "sin_precio"
+    precio_actual = precios[0]
+    precio_ant = precios[1] if len(precios) > 1 and precios[1] > precio_actual else None
+
+    # Localización fiable desde <title> ("... en Municipio, Provincia - Hipoges") o <h1>
+    loc_source = page_title.replace(" - Hipoges", "").strip()
+    if " en " in loc_source:
+        loc_tail = loc_source.rsplit(" en ", 1)[-1].strip()
+    else:
+        loc_tail = titulo
+    muni_raw, prov_raw = localizar(loc_tail)
+    if not prov_raw:
+        muni_raw, prov_raw = localizar(titulo)
+    provincia = normalize_province(prov_raw)
+    municipio = (muni_raw or provincia).strip()
+
+    m_m2 = RE_DET_M2.search(pipe_text) or RE_META_M2.search(meta_desc) or RE_M2.search(head_block)
+    m_hab = RE_DET_HAB.search(pipe_text)
+    m_ban = RE_DET_BANO.search(pipe_text)
+
+    det = leer_ficha(html_text, ref)
+    foto = det["fotos"][0] if det["fotos"] else None
+
+    ficha = {
+        "ref": ref,
+        "tipo": "CDR" if es_cdr else "REO",
+        "clase": clase_legible,
+        "categoria_bien": categoria_bien,
+        "tipologia": tipologia,
+        "titulo": titulo,
+        "municipio": municipio,
+        "provincia": provincia,
+        "m2": entero(m_m2.group(1)) if m_m2 else None,
+        "hab": int(m_hab.group(1)) if m_hab else None,
+        "banos": int(m_ban.group(1)) if m_ban else None,
+        "precio": precio_actual,
+        "precio_ant": precio_ant,
+        "foto": foto,
+    }
+    return ficha, det, "ok"
 
 
 def barrer_slug(
@@ -947,6 +1129,317 @@ def log_run(
         print(f"[WARN] No se pudo registrar log en granja_ocupadas_runs: {exc}", flush=True)
 
 
+# ── Helpers Sitemap Seen (foto inicial y seguimiento diario ultrarrápido) ────
+
+def fetch_seen_sitemap_refs() -> set[str]:
+    seen: set[str] = set()
+    offset = 0
+    step = 1000
+    while True:
+        resp = requests.get(
+            f"{SUPABASE_URL}/rest/v1/hipoges_sitemap_seen",
+            headers={**supabase_headers(), "Range-Unit": "items", "Range": f"{offset}-{offset + step - 1}"},
+            params={"select": "ref"},
+            timeout=30,
+        )
+        if resp.status_code == 416:
+            break
+        resp.raise_for_status()
+        rows = resp.json()
+        if not rows:
+            break
+        for r in rows:
+            if r.get("ref"):
+                seen.add(str(r["ref"]).upper())
+        if len(rows) < step:
+            break
+        offset += step
+    return seen
+
+
+def upsert_seen_sitemap_refs(records: list[dict[str, Any]]) -> int:
+    if not records:
+        return 0
+    total = 0
+    headers = {
+        **supabase_headers(),
+        "Prefer": "resolution=merge-duplicates,return=minimal",
+    }
+    for i in range(0, len(records), 500):
+        chunk = records[i : i + 500]
+        resp = requests.post(
+            f"{SUPABASE_URL}/rest/v1/hipoges_sitemap_seen",
+            headers=headers,
+            params={"on_conflict": "ref"},
+            json=chunk,
+            timeout=45,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"Error UPSERT hipoges_sitemap_seen lote {i}: HTTP {resp.status_code} {resp.text[:240]}")
+        total += len(chunk)
+    return total
+
+
+def run_sitemap_seed() -> int:
+    """Foto inicial de 10 segundos: guarda todas las referencias actuales del sitemap oficial."""
+    started_at = now_utc_iso()
+    t0 = time.time()
+    if not SUPABASE_KEY:
+        print("[ERROR] Falta SUPABASE_SERVICE_KEY.", flush=True)
+        return 1
+
+    print("=" * 68, flush=True)
+    print("  InvestorMAP — Hipoges Sitemap Foto Inicial (Seed)", flush=True)
+    print("=" * 68, flush=True)
+
+    web = Web()
+    try:
+        refs = web.descargar_sitemap()
+    except (Bloqueo, FalloRed) as e:
+        print(f"[ERROR] No se pudo leer sitemap: {e}", flush=True)
+        log_run("hipoges_sitemap_seed", "error", 0, 0, 0, 0, 0, time.time() - t0, started_at, str(e))
+        return 2
+
+    if len(refs) < 500:
+        msg = f"Sitemap inusualmente pequeño ({len(refs)} refs); abortando por seguridad."
+        print(f"[WARN] {msg}", flush=True)
+        return 1
+
+    existing_map = fetch_existing_hipoges()
+    now_iso = now_utc_iso()
+    records = [
+        {
+            "ref": ref,
+            "status": "imported" if f"hipoges-{ref}" in existing_map else "seed",
+            "last_seen_at": now_iso,
+        }
+        for ref in refs
+    ]
+    saved = upsert_seen_sitemap_refs(records)
+    imported_cnt = sum(1 for r in records if r["status"] == "imported")
+    dur = time.time() - t0
+    print(
+        f"[SEED OK] {saved} referencias registradas en hipoges_sitemap_seen "
+        f"({imported_cnt} ya importadas en Radar · {saved - imported_cnt} stock/garajes/subastas base) en {dur:.1f}s.",
+        flush=True,
+    )
+    log_run(
+        mode="hipoges_sitemap_seed",
+        status="ok",
+        total_recibidos=len(refs),
+        nuevas=0,
+        actualizadas=0,
+        bajadas_detectadas=0,
+        retiradas=0,
+        duracion_seg=dur,
+        started_at=started_at,
+        notas=f"Foto inicial sitemap: {saved} refs ({imported_cnt} en Radar)",
+    )
+    return 0
+
+
+def run_sitemap_daily(
+    groups_raw: str,
+    provinces_raw: str,
+    max_details: int,
+    dry_run: bool,
+) -> int:
+    """Actualización diaria ultrarrápida (~1-3 min): solo lee fichas NUEVAS del sitemap y retira vendidos."""
+    started_at = now_utc_iso()
+    t0 = time.time()
+    if not dry_run and not SUPABASE_KEY:
+        print("[ERROR] Falta SUPABASE_SERVICE_KEY.", flush=True)
+        return 1
+
+    allowed_groups = {
+        g.strip().lower()
+        for g in groups_raw.split(",")
+        if g.strip().lower() in GROUP_SLUGS
+    }
+    if not allowed_groups:
+        allowed_groups = {"viviendas", "naves", "suelo", "locales"}
+    prov_filters = [_norm_key(p) for p in provinces_raw.split(",") if _norm_key(p)]
+
+    print("=" * 68, flush=True)
+    print("  InvestorMAP — Hipoges Novedades Sitemap (Diario · 0 € Apify)", flush=True)
+    print(
+        f"  Grupos: {sorted(allowed_groups)} | Provincias: {provinces_raw or 'Todas'} | max_details={max_details}",
+        flush=True,
+    )
+    print("=" * 68, flush=True)
+
+    web = Web()
+    try:
+        sitemap_refs = web.descargar_sitemap()
+    except (Bloqueo, FalloRed) as e:
+        msg = f"Fallo leyendo sitemap: {e}"
+        print(f"[ERROR] {msg}", flush=True)
+        if not dry_run:
+            log_run("hipoges_sitemap_daily", "error", 0, 0, 0, 0, 0, time.time() - t0, started_at, msg)
+        return 2
+
+    if len(sitemap_refs) < 1000:
+        msg = f"Sitemap incompleto ({len(sitemap_refs)} refs < 1000); se aborta sin retirar activos."
+        print(f"[WARN] {msg}", flush=True)
+        if not dry_run:
+            log_run("hipoges_sitemap_daily", "error", len(sitemap_refs), 0, 0, 0, 0, time.time() - t0, started_at, msg)
+        return 1
+
+    sitemap_set = set(sitemap_refs)
+    seen_refs = set() if dry_run else fetch_seen_sitemap_refs()
+    existing_map = {} if dry_run else fetch_existing_hipoges()
+    print(
+        f"[SITEMAP] {len(sitemap_refs)} refs activas en Hipoges | {len(seen_refs)} conocidas en BD | {len(existing_map)} Hipoges en Radar",
+        flush=True,
+    )
+
+    # Si nunca se tomó foto inicial, inicializar primero para no abrir 10.000 fichas de golpe
+    if not dry_run and len(seen_refs) == 0:
+        print("[SEED] Tabla hipoges_sitemap_seen vacía -> creando foto inicial automática...", flush=True)
+        return run_sitemap_seed()
+
+    now_iso = now_utc_iso()
+
+    # 1. Retirar automáticamente activos de Hipoges que ya desaparecieron del sitemap
+    retiradas = 0
+    to_retire_iids: list[str] = []
+    retired_seen_rows: list[dict[str, Any]] = []
+    for iid, row in existing_map.items():
+        if row.get("estado") != "activa":
+            continue
+        ref_code = iid.replace("hipoges-", "", 1).upper()
+        if ref_code not in sitemap_set:
+            to_retire_iids.append(iid)
+            retired_seen_rows.append({"ref": ref_code, "status": "retired", "last_seen_at": now_iso})
+
+    if not dry_run and to_retire_iids:
+        # Guarda de seguridad: evitar retirada masiva anómala (>30 % de todo Hipoges a la vez)
+        active_hipoges = sum(1 for r in existing_map.values() if r.get("estado") == "activa")
+        if active_hipoges > 100 and len(to_retire_iids) > active_hipoges * 0.35:
+            print(
+                f"[GUARD] Retirada anómala detectada ({len(to_retire_iids)}/{active_hipoges}); se omite por seguridad.",
+                flush=True,
+            )
+        else:
+            for i in range(0, len(to_retire_iids), 100):
+                chunk = to_retire_iids[i : i + 100]
+                resp = requests.patch(
+                    f"{SUPABASE_URL}/rest/v1/granja_ocupadas",
+                    headers={**supabase_headers(), "Prefer": "return=minimal"},
+                    params={"idealista_id": f"in.({','.join(chunk)})"},
+                    json={"estado": "retirada", "updated_at": now_iso},
+                    timeout=30,
+                )
+                if resp.ok:
+                    retiradas += len(chunk)
+            upsert_seen_sitemap_refs(retired_seen_rows)
+            print(f"[CLEANUP] {retiradas} activos de Hipoges vendidos/retirados automáticamente.", flush=True)
+
+    # 2. Detectar referencias genuinamente NUEVAS hoy
+    new_refs = [
+        ref for ref in sitemap_refs if ref not in seen_refs and f"hipoges-{ref}" not in existing_map
+    ]
+    print(f"[NOVEDADES] {len(new_refs)} referencias nuevas detectadas hoy en sitemap.", flush=True)
+
+    cap = max_details if max_details > 0 else 150
+    to_inspect = new_refs[:cap]
+    valid_fichas: list[dict[str, Any]] = []
+    details_by_ref: dict[str, dict[str, Any]] = {}
+    seen_updates: list[dict[str, Any]] = []
+    discarded_count = 0
+    blocked_msg: str | None = None
+
+    for idx, ref in enumerate(to_inspect, start=1):
+        try:
+            st, html_det = web.pagina(f"/es/detail/{ref}")
+            if not html_det or st == 404:
+                seen_updates.append({"ref": ref, "status": "ignored", "last_seen_at": now_iso})
+                discarded_count += 1
+                continue
+            ficha, det, reason = parse_standalone_detail(html_det, ref, allowed_groups)
+            if ficha is None or det is None:
+                seen_updates.append({"ref": ref, "status": "ignored", "last_seen_at": now_iso})
+                discarded_count += 1
+            else:
+                if prov_filters and not any(
+                    pf in _norm_key(ficha["provincia"]) or _norm_key(ficha["provincia"]) in pf
+                    for pf in prov_filters
+                ):
+                    seen_updates.append({"ref": ref, "status": "ignored", "last_seen_at": now_iso})
+                    discarded_count += 1
+                else:
+                    valid_fichas.append(ficha)
+                    details_by_ref[ref] = det
+                    seen_updates.append({"ref": ref, "status": "imported", "last_seen_at": now_iso})
+            if idx == 1 or idx % 15 == 0 or idx == len(to_inspect):
+                print(
+                    f"  [NOVEDADES] {idx}/{len(to_inspect)} inspeccionadas -> válidas={len(valid_fichas)} | descartadas={discarded_count}",
+                    flush=True,
+                )
+        except Bloqueo as e:
+            blocked_msg = f"Bloqueo tras {idx}/{len(to_inspect)}: {e}"
+            print(f"[BLOQUEO] {blocked_msg}", flush=True)
+            break
+        except FalloRed as e:
+            print(f"  [WARN] Fallo leyendo {ref}: {e}", flush=True)
+
+    if dry_run:
+        print(f"[DRY-RUN] Novedades válidas={len(valid_fichas)} | descartadas={discarded_count} | a retirar={len(to_retire_iids)}", flush=True)
+        return 0
+
+    nuevas, actualizadas, bajadas = 0, 0, 0
+    dedup_clusters, dedup_retired = 0, 0
+
+    if valid_fichas:
+        centroids = fetch_muni_centroids()
+        geocoder = Geocoder(centroids)
+        rows, nuevas, actualizadas, bajadas = build_upsert_rows(
+            valid_fichas, details_by_ref, existing_map, geocoder
+        )
+        upserted = upsert_batches(rows)
+        print(f"[SUPABASE] Upsert novedades OK: {upserted} filas (nuevas={nuevas})", flush=True)
+
+        try:
+            import sync_idealista_ocupadas as idealista_sync
+
+            dedup_clusters, dedup_retired = idealista_sync.deduplicate_active_listings(dry_run=False)
+        except Exception as exc:
+            print(f"[DEDUP][WARN] Omitida deduplicación: {exc}", flush=True)
+
+    if seen_updates:
+        upsert_seen_sitemap_refs(seen_updates)
+
+    dur = time.time() - t0
+    notas = (
+        f"sitemap={len(sitemap_refs)} | nuevas_refs={len(new_refs)} | leidas={len(seen_updates)} | "
+        f"validas={len(valid_fichas)} | descartadas={discarded_count} | retiradas={retiradas}"
+    )
+    if blocked_msg:
+        notas = f"PARCIAL ({blocked_msg[:120]}) | " + notas
+
+    log_run(
+        mode="hipoges_sitemap_daily",
+        status="ok" if not blocked_msg else "partial",
+        total_recibidos=len(new_refs),
+        nuevas=nuevas,
+        actualizadas=actualizadas,
+        bajadas_detectadas=bajadas,
+        retiradas=retiradas + dedup_retired,
+        duracion_seg=dur,
+        started_at=started_at,
+        notas=notas,
+    )
+
+    print("=" * 68, flush=True)
+    print(
+        f"  Hipoges Sitemap Diario completado en {dur:.1f}s | Coste: $0.00 | "
+        f"Nuevas válidas: {nuevas} | Descartadas: {discarded_count} | Retiradas: {retiradas}",
+        flush=True,
+    )
+    print("=" * 68, flush=True)
+    return 0
+
+
 # ── Modos de ejecución ───────────────────────────────────────────────────────
 
 def run_probe(province_slug: str) -> int:
@@ -1223,9 +1716,9 @@ def main() -> int:
     ap.add_argument("--province", default="alicante", help="Slug provincia para --probe")
     ap.add_argument(
         "--operation",
-        choices=["cdr", "reo", "both"],
-        default="cdr",
-        help="cdr=Solo Cesiones de remate, reo=Solo REO, both=CDR + REO",
+        choices=["sitemap_daily", "sitemap_seed", "cdr", "reo", "both"],
+        default="sitemap_daily",
+        help="sitemap_daily=Novedades diarias (~2 min), sitemap_seed=Foto inicial, cdr=Cesiones, reo=REOs, both=CDR+REO",
     )
     ap.add_argument(
         "--groups",
@@ -1254,6 +1747,15 @@ def main() -> int:
 
     if args.probe:
         return run_probe(args.province.strip().lower() or "alicante")
+    if args.operation == "sitemap_seed":
+        return run_sitemap_seed()
+    if args.operation == "sitemap_daily":
+        return run_sitemap_daily(
+            groups_raw=args.groups,
+            provinces_raw=args.provinces,
+            max_details=max(0, args.max_details),
+            dry_run=args.dry_run,
+        )
     return run_import(
         operation=args.operation,
         groups_raw=args.groups,

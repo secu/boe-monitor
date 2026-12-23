@@ -1,14 +1,16 @@
-name: InvestorMAP — Hipoges REO & CDR (Manual)
+name: InvestorMAP — Hipoges REO & CDR (Diario Sitemap + Manual)
 
 on:
   workflow_dispatch:
     inputs:
       operation:
-        description: 'Operación a importar (cdr=Solo Cesiones, reo=Solo REOs, both=CDR + REO)'
+        description: 'Operación (sitemap_daily=Novedades hoy ~2 min, sitemap_seed=Foto inicial, cdr=Solo CDR, reo=Solo REO, both=CDR+REO)'
         required: true
-        default: 'cdr'
+        default: 'sitemap_daily'
         type: choice
         options:
+          - sitemap_daily
+          - sitemap_seed
           - cdr
           - reo
           - both
@@ -16,7 +18,7 @@ on:
       groups:
         description: 'Tipos de bien separados por coma (viviendas,naves,suelo,locales)'
         required: false
-        default: 'viviendas,naves,suelo'
+        default: 'viviendas,naves,suelo,locales'
         type: string
       provinces:
         description: 'Opcional: provincias separadas por coma (vacío = toda España)'
@@ -26,17 +28,17 @@ on:
       max_details:
         description: 'Máx. fichas detalladas a leer por ejecución (fotos, desc, ocupación, catastro, proindiviso, VPO)'
         required: false
-        default: '80'
+        default: '150'
         type: string
       max_pages:
-        description: 'Máx. páginas por listado (0 = todas; ej. 5 para prueba rápida)'
+        description: 'Máx. páginas por listado en modo cdr/reo/both (0 = todas)'
         required: false
         default: '0'
         type: string
 
 jobs:
   hipoges-sync:
-    name: Hipoges REO & CDR (${{ github.event.inputs.operation || 'cdr' }})
+    name: Hipoges (${{ github.event.inputs.operation || 'sitemap_daily' }})
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -57,10 +59,10 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
         run: |
-          OP="${{ github.event.inputs.operation || 'cdr' }}"
-          GROUPS="${{ github.event.inputs.groups || 'viviendas,naves,suelo' }}"
+          OP="${{ github.event.inputs.operation || 'sitemap_daily' }}"
+          GROUPS="${{ github.event.inputs.groups || 'viviendas,naves,suelo,locales' }}"
           PROVINCES="${{ github.event.inputs.provinces || '' }}"
-          MAX_DETAILS="${{ github.event.inputs.max_details || '80' }}"
+          MAX_DETAILS="${{ github.event.inputs.max_details || '150' }}"
           MAX_PAGES="${{ github.event.inputs.max_pages || '0' }}"
           if [ "$OP" = "probe" ]; then
             python sync_hipoges.py --probe
