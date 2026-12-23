@@ -3,24 +3,42 @@ name: InvestorMAP — Hipoges REO & CDR (Manual)
 on:
   workflow_dispatch:
     inputs:
-      mode:
-        description: 'Modo (probe = solo prueba de conectividad sin escribir en Supabase)'
+      operation:
+        description: 'Operación a importar (cdr=Solo Cesiones, reo=Solo REOs, both=CDR + REO)'
         required: true
-        default: 'probe'
+        default: 'cdr'
         type: choice
         options:
+          - cdr
+          - reo
+          - both
           - probe
-      province:
-        description: 'Slug de provincia para prueba (ej. alicante, malaga)'
+      groups:
+        description: 'Tipos de bien separados por coma (viviendas,naves,suelo,locales)'
         required: false
-        default: 'alicante'
+        default: 'viviendas,naves,suelo'
+        type: string
+      provinces:
+        description: 'Opcional: provincias separadas por coma (vacío = toda España)'
+        required: false
+        default: ''
+        type: string
+      max_details:
+        description: 'Máx. fichas detalladas a leer por ejecución (fotos, desc, ocupación, catastro, proindiviso, VPO)'
+        required: false
+        default: '80'
+        type: string
+      max_pages:
+        description: 'Máx. páginas por listado (0 = todas; ej. 5 para prueba rápida)'
+        required: false
+        default: '0'
         type: string
 
 jobs:
   hipoges-sync:
-    name: Hipoges REO & CDR (${{ github.event.inputs.mode || 'probe' }})
+    name: Hipoges REO & CDR (${{ github.event.inputs.operation || 'cdr' }})
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 90
 
     steps:
       - name: Checkout repositorio
@@ -34,7 +52,23 @@ jobs:
       - name: Instalar dependencias
         run: pip install requests beautifulsoup4
 
-      - name: Ejecutar prueba Hipoges
+      - name: Ejecutar sincronización Hipoges
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
         run: |
-          PROVINCE="${{ github.event.inputs.province || 'alicante' }}"
-          python sync_hipoges.py --probe --province "$PROVINCE"
+          OP="${{ github.event.inputs.operation || 'cdr' }}"
+          GROUPS="${{ github.event.inputs.groups || 'viviendas,naves,suelo' }}"
+          PROVINCES="${{ github.event.inputs.provinces || '' }}"
+          MAX_DETAILS="${{ github.event.inputs.max_details || '80' }}"
+          MAX_PAGES="${{ github.event.inputs.max_pages || '0' }}"
+          if [ "$OP" = "probe" ]; then
+            python sync_hipoges.py --probe
+          else
+            python sync_hipoges.py \
+              --operation "$OP" \
+              --groups "$GROUPS" \
+              --provinces "$PROVINCES" \
+              --max-details "$MAX_DETAILS" \
+              --max-pages "$MAX_PAGES"
+          fi
