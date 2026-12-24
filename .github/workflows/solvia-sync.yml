@@ -1,21 +1,43 @@
-name: InvestorMAP — Solvia REO (Probe Paso 1)
+name: InvestorMAP — Solvia REO Directo (Diario + Manual · 0 € Apify)
 
 on:
   workflow_dispatch:
     inputs:
       operation:
-        description: 'Operación (Paso 1: solo probe)'
+        description: 'Operación (daily=Barrido diario, manual=Bajo demanda, probe=Solo lectura)'
         required: true
-        default: 'probe'
+        default: 'daily'
         type: choice
         options:
+          - daily
+          - manual
           - probe
+      groups:
+        description: 'Tipos de bien separados por coma (viviendas,naves,suelos,locales)'
+        required: false
+        default: 'viviendas,naves,suelos,locales'
+        type: string
+      provinces:
+        description: 'Opcional: provincias separadas por coma (vacío = toda España)'
+        required: false
+        default: ''
+        type: string
+      max_details:
+        description: 'Máx. fichas ng-state nuevas a leer por ejecución (catastro, cartera, ocupación, proindiviso, VPO)'
+        required: false
+        default: '250'
+        type: string
+      max_pages:
+        description: 'Máx. páginas por grupo (0 = todas las páginas)'
+        required: false
+        default: '0'
+        type: string
 
 jobs:
   solvia-sync:
-    name: Solvia (${{ github.event.inputs.operation || 'probe' }})
+    name: Solvia (${{ github.event.inputs.operation || 'daily' }})
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 180
 
     steps:
       - name: Checkout repositorio
@@ -29,5 +51,23 @@ jobs:
       - name: Instalar dependencias
         run: pip install requests beautifulsoup4
 
-      - name: Ejecutar probe Solvia (solo lectura)
-        run: python sync_solvia.py --probe
+      - name: Ejecutar sincronización Solvia
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: |
+          OP="${{ github.event.inputs.operation || 'daily' }}"
+          GROUPS="${{ github.event.inputs.groups || 'viviendas,naves,suelos,locales' }}"
+          PROVINCES="${{ github.event.inputs.provinces || '' }}"
+          MAX_DETAILS="${{ github.event.inputs.max_details || '250' }}"
+          MAX_PAGES="${{ github.event.inputs.max_pages || '0' }}"
+          if [ "$OP" = "probe" ]; then
+            python sync_solvia.py --probe
+          else
+            python sync_solvia.py \
+              --operation "$OP" \
+              --groups "$GROUPS" \
+              --provinces "$PROVINCES" \
+              --max-details "$MAX_DETAILS" \
+              --max-pages "$MAX_PAGES"
+          fi
