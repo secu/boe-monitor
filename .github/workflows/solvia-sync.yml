@@ -1,0 +1,33 @@
+name: InvestorMAP — Solvia REO (Probe Paso 1)
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: 'Operación (Paso 1: solo probe)'
+        required: true
+        default: 'probe'
+        type: choice
+        options:
+          - probe
+
+jobs:
+  solvia-sync:
+    name: Solvia (${{ github.event.inputs.operation || 'probe' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Instalar dependencias
+        run: pip install requests beautifulsoup4
+
+      - name: Ejecutar probe Solvia (solo lectura)
+        run: python sync_solvia.py --probe
