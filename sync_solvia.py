@@ -269,7 +269,7 @@ def format_cartera_short(cartera: str | None, vendedor: str | None) -> str:
     if not raw:
         return "Solvia"
     low = sin_tildes(raw)
-    if "cerberus" in low or "promontoria" in low:
+    if "cerberus" in low or "promontoria" in low or "promotoria" in low:
         return "Solvia · Cerberus"
     if "caixabank" in low or "livingcenter" in low or "buildingcenter" in low:
         return "Solvia · CaixaBank"
@@ -681,8 +681,7 @@ def leer_ficha(texto: str) -> dict[str, Any] | None:
     cat = re.sub(r"\s", "", c.get("refCatastral") or "").upper()
     catastro = cat if re.fullmatch(r"[0-9A-Z]{14}(?:[0-9A-Z]{6})?", cat) else ""
     vpo = int(
-        bool(c.get("vpo"))
-        or bool(c.get("regimenProteccionVPO"))
+        (c.get("vpo") is True)
         or bool(re.search(r"protecci[oó]n (?:oficial|p[uú]blica)|\bv\.?p\.?[op]\b", plano, re.I))
     )
 
