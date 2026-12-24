@@ -1014,9 +1014,10 @@ def build_upsert_rows(
         if lat is None or lng is None:
             lat, lng = geocoder.resolve(f["municipio"], f["provincia"])
 
-        precio_int = int(precio_nuevo)
-        former_portal = int(f["precio_ant"]) if f.get("precio_ant") else None
-        precio_m2 = round(precio_int / m2) if m2 and m2 > 0 else None
+        precio_int = int(round(float(precio_nuevo)))
+        former_portal = int(round(float(f["precio_ant"]))) if f.get("precio_ant") else None
+        m2_int = int(round(float(m2))) if m2 is not None and float(m2) > 0 else None
+        precio_m2 = int(round(precio_int / m2_int)) if m2_int and m2_int > 0 else None
         direccion_aprox = (f.get("via") or f["titulo"])[:220]
 
         resumen_clave = clean_summary(
@@ -1098,16 +1099,16 @@ def build_upsert_rows(
                 "lat": lat,
                 "lng": lng,
                 "precio_actual": precio_int,
-                "precio_inicial": precio_inicial,
-                "precio_anterior": precio_anterior,
+                "precio_inicial": int(precio_inicial),
+                "precio_anterior": int(precio_anterior) if precio_anterior is not None else None,
                 "bajada_pct": bajada_pct,
-                "bajada_eur": bajada_eur,
-                "num_bajadas": num_bajadas,
+                "bajada_eur": int(bajada_eur),
+                "num_bajadas": int(num_bajadas),
                 "price_history": history[-20:],
-                "m2": m2,
+                "m2": m2_int,
                 "precio_m2": precio_m2,
-                "habitaciones": f.get("hab"),
-                "banos": f.get("banos"),
+                "habitaciones": int(f["hab"]) if f.get("hab") is not None else None,
+                "banos": int(f["banos"]) if f.get("banos") is not None else None,
                 "planta": planta,
                 "ascensor": None,
                 "exterior": None,
