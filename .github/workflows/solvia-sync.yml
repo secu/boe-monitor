@@ -57,7 +57,7 @@ jobs:
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
         run: |
           OP="${{ github.event.inputs.operation || 'daily' }}"
-          GROUPS="${{ github.event.inputs.groups || 'viviendas,naves,suelos,locales' }}"
+          SOLVIA_GROUPS="${{ github.event.inputs.groups || 'viviendas,naves,suelos,locales' }}"
           PROVINCES="${{ github.event.inputs.provinces || '' }}"
           MAX_DETAILS="${{ github.event.inputs.max_details || '250' }}"
           MAX_PAGES="${{ github.event.inputs.max_pages || '0' }}"
@@ -66,7 +66,7 @@ jobs:
           else
             python sync_solvia.py \
               --operation "$OP" \
-              --groups "$GROUPS" \
+              --groups "$SOLVIA_GROUPS" \
               --provinces "$PROVINCES" \
               --max-details "$MAX_DETAILS" \
               --max-pages "$MAX_PAGES"

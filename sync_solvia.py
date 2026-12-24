@@ -799,8 +799,17 @@ def fetch_solvia_seen() -> dict[str, str]:
 def upsert_solvia_seen(records: list[dict[str, Any]]) -> int:
     if not records:
         return 0
-    # Deduplicar por idealista_id (último gana)
-    dedup = {r["idealista_id"]: r for r in records}
+    # Deduplicar por idealista_id (último gana) y normalizar claves exactas (PostgREST PGRST102)
+    fallback_now = now_utc_iso()
+    dedup: dict[str, dict[str, Any]] = {}
+    for r in records:
+        iid = str(r["idealista_id"])
+        dedup[iid] = {
+            "idealista_id": iid,
+            "status": str(r.get("status") or "reo"),
+            "cartera": (str(r["cartera"]).strip() or None) if r.get("cartera") is not None else None,
+            "last_seen_at": str(r.get("last_seen_at") or fallback_now),
+        }
     items = list(dedup.values())
     total = 0
     headers = {**supabase_headers(), "Prefer": "resolution=merge-duplicates,return=minimal"}

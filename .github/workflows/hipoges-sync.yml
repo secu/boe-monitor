@@ -60,7 +60,7 @@ jobs:
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
         run: |
           OP="${{ github.event.inputs.operation || 'sitemap_daily' }}"
-          GROUPS="${{ github.event.inputs.groups || 'viviendas,naves,suelo,locales' }}"
+          HIPOGES_GROUPS="${{ github.event.inputs.groups || 'viviendas,naves,suelo,locales' }}"
           PROVINCES="${{ github.event.inputs.provinces || '' }}"
           MAX_DETAILS="${{ github.event.inputs.max_details || '150' }}"
           MAX_PAGES="${{ github.event.inputs.max_pages || '0' }}"
@@ -69,7 +69,7 @@ jobs:
           else
             python sync_hipoges.py \
               --operation "$OP" \
-              --groups "$GROUPS" \
+              --groups "$HIPOGES_GROUPS" \
               --provinces "$PROVINCES" \
               --max-details "$MAX_DETAILS" \
               --max-pages "$MAX_PAGES"
