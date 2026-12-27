@@ -1,0 +1,39 @@
+name: InvestorMAP — Notariado + MIVAU Referencias Oficiales (Mensual · 0 €)
+
+on:
+  schedule:
+    # Día 5 de cada mes a las 06:30 UTC (~07:30/08:30 Madrid), justo tras el boletín mensual del Notariado
+    - cron: '30 6 5 * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Solo prueba de lectura sin escribir en Supabase'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  notariado-mivau-sync:
+    name: Sync Notariado (3.007 municipios) + MIVAU
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Ejecutar sincronización Notariado + MIVAU
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: |
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            python sync_notariado_mivau.py --dry-run
+          else
+            python sync_notariado_mivau.py
+          fi
