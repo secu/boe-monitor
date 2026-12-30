@@ -24,8 +24,8 @@ GEOAPIFY_KEY = os.environ.get("GEOAPIFY_KEY", "")
 
 SUPABASE_HEADERS = {
     "apikey": SUPABASE_KEY,
-    "Authorization": f"Bearer {SUPABASE_KEY}",
     "Content-Type": "application/json",
+    **({"Authorization": f"Bearer {SUPABASE_KEY}"} if SUPABASE_KEY.startswith("eyJ") else {}),
 }
 
 HEADERS = {

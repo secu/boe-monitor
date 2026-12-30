@@ -180,11 +180,13 @@ def normalize_province(raw: str) -> str:
 
 
 def supabase_headers() -> dict[str, str]:
-    return {
+    headers = {
         "apikey": SUPABASE_KEY,
-        "Authorization": f"Bearer {SUPABASE_KEY}",
         "Content-Type": "application/json",
     }
+    if SUPABASE_KEY.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {SUPABASE_KEY}"
+    return headers
 
 
 # ── Robots & Cliente HTTP respetuoso ─────────────────────────────────────────

@@ -426,15 +426,17 @@ def supabase_upsert(base_url: str, service_key: str, table: str, rows: list[dict
     total = len(rows)
     for i in range(0, total, batch_size):
         chunk = rows[i : i + batch_size]
+        req_headers = {
+            "apikey": service_key,
+            "Content-Type": "application/json",
+            "Prefer": "resolution=merge-duplicates,return=minimal",
+        }
+        if service_key.startswith("eyJ"):
+            req_headers["Authorization"] = f"Bearer {service_key}"
         req = urllib.request.Request(
             endpoint,
             data=json.dumps(chunk, ensure_ascii=False).encode("utf-8"),
-            headers={
-                "apikey": service_key,
-                "Authorization": f"Bearer {service_key}",
-                "Content-Type": "application/json",
-                "Prefer": "resolution=merge-duplicates,return=minimal",
-            },
+            headers=req_headers,
             method="POST",
         )
         try:

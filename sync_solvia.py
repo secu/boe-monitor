@@ -721,11 +721,13 @@ def leer_ficha(texto: str) -> dict[str, Any] | None:
 # ── Helpers Supabase (caché + geocoding + upsert + dedup + log) ──────────────
 
 def supabase_headers() -> dict[str, str]:
-    return {
+    headers = {
         "apikey": SUPABASE_KEY,
-        "Authorization": f"Bearer {SUPABASE_KEY}",
         "Content-Type": "application/json",
     }
+    if SUPABASE_KEY.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {SUPABASE_KEY}"
+    return headers
 
 
 def fetch_existing_solvia() -> tuple[dict[str, dict[str, Any]], dict[tuple[str, str], str]]:

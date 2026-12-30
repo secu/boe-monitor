@@ -828,11 +828,13 @@ def parse_npl_page(html_txt: str, loan_id: str, url: str) -> tuple[dict[str, Any
 # ── Helpers Supabase ─────────────────────────────────────────────────────────
 
 def supabase_headers() -> dict[str, str]:
-    return {
+    headers = {
         "apikey": SUPABASE_KEY,
-        "Authorization": f"Bearer {SUPABASE_KEY}",
         "Content-Type": "application/json",
     }
+    if SUPABASE_KEY.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {SUPABASE_KEY}"
+    return headers
 
 
 def fetch_existing_aliseda() -> dict[str, dict[str, Any]]:
