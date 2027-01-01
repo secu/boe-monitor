@@ -407,44 +407,60 @@ class Web:
             self.ultima = time.monotonic()
 
     def cargar_robots(self) -> str:
-        try:
-            r = self._get(BASE + "/robots.txt")
-        except requests.RequestException as e:
-            raise FalloRed(f"No se pudo leer robots.txt: {e}") from e
-        if r.status_code in (401, 403, 429):
-            raise Bloqueo(f"robots.txt devolvió {r.status_code}")
-        if r.status_code >= 500:
-            raise FalloRed(f"robots.txt devolvió {r.status_code}")
-        texto = r.text if r.status_code == 200 else ""
-        self.reglas = reglas_robots(texto)
-        self.sitemaps_robots = [
-            line.split(":", 1)[1].strip()
-            for line in texto.splitlines()
-            if line.lower().startswith("sitemap:")
-        ]
-        return texto
+        last_err: Exception | None = None
+        for intento in (1, 2, 3):
+            try:
+                r = self._get(BASE + "/robots.txt")
+            except requests.RequestException as e:
+                last_err = e
+                if intento < 3:
+                    wait_s = 6 * intento
+                    print(f"[WEB][RETRY] robots.txt timeout/red (intento {intento}/3), esperando {wait_s}s: {e}", flush=True)
+                    time.sleep(wait_s)
+                    continue
+                raise FalloRed(f"No se pudo leer robots.txt tras 3 intentos: {e}") from e
+            if r.status_code in (401, 403, 429):
+                raise Bloqueo(f"robots.txt devolvió {r.status_code}")
+            if r.status_code >= 500:
+                if intento < 3:
+                    wait_s = 6 * intento
+                    print(f"[WEB][RETRY] robots.txt HTTP {r.status_code} (intento {intento}/3), esperando {wait_s}s", flush=True)
+                    time.sleep(wait_s)
+                    continue
+                raise FalloRed(f"robots.txt devolvió {r.status_code}")
+            texto = r.text if r.status_code == 200 else ""
+            self.reglas = reglas_robots(texto)
+            self.sitemaps_robots = [
+                line.split(":", 1)[1].strip()
+                for line in texto.splitlines()
+                if line.lower().startswith("sitemap:")
+            ]
+            return texto
+        raise FalloRed(f"No se pudo leer robots.txt: {last_err}")
 
     def pagina(self, ruta: str) -> str | None:
         if self.reglas is None:
             self.cargar_robots()
         if not permitido(self.reglas or [], ruta):
             raise Bloqueo(f"robots.txt ya no permite leer {ruta.split('?')[0]}")
-        for intento in (1, 2):
+        for intento in (1, 2, 3):
             try:
                 r = self._get(BASE + ruta)
             except requests.RequestException as e:
-                if intento == 2:
+                if intento == 3:
                     raise FalloRed(str(e)) from e
-                time.sleep(PAUSA * 3)
+                wait_s = PAUSA * (intento * 2)
+                print(f"[WEB][RETRY] {ruta} timeout/red (intento {intento}/3), esperando {wait_s:.0f}s", flush=True)
+                time.sleep(wait_s)
                 continue
             if r.status_code in (401, 403, 429):
                 raise Bloqueo(f"La web devolvió HTTP {r.status_code} en {ruta}")
             if r.status_code == 404:
                 return None
             if r.status_code >= 400:
-                if intento == 2:
+                if intento == 3:
                     raise FalloRed(f"La web devolvió HTTP {r.status_code} en {ruta}")
-                time.sleep(PAUSA * 3)
+                time.sleep(PAUSA * (intento * 2))
                 continue
             r.encoding = "utf-8"
             if "Incapsula incident" in r.text or "Request unsuccessful" in r.text:
@@ -730,18 +746,43 @@ def supabase_headers() -> dict[str, str]:
     return headers
 
 
+def _supabase_get_with_retry(url: str, headers: dict[str, str], params: dict[str, str], timeout: int = 45) -> requests.Response:
+    last_err: Exception | None = None
+    for intento in (1, 2, 3, 4):
+        try:
+            resp = requests.get(url, headers=headers, params=params, timeout=timeout)
+        except requests.RequestException as e:
+            last_err = e
+            if intento < 4:
+                wait_s = 3 * intento
+                print(f"[SUPABASE][RETRY] Error red GET (intento {intento}/4), esperando {wait_s}s: {e}", flush=True)
+                time.sleep(wait_s)
+                continue
+            raise
+        if resp.status_code in (429, 500, 502, 503, 504) and intento < 4:
+            wait_s = 4 * intento
+            print(f"[SUPABASE][RETRY] HTTP {resp.status_code} GET (intento {intento}/4), esperando {wait_s}s", flush=True)
+            time.sleep(wait_s)
+            continue
+        return resp
+    if last_err:
+        raise last_err
+    raise RuntimeError("Fallo inesperado en _supabase_get_with_retry")
+
+
 def fetch_existing_solvia() -> tuple[dict[str, dict[str, Any]], dict[tuple[str, str], str]]:
     """Devuelve (existing_by_iid, alias_by_id1_id2) para fusionar sin duplicados con los 104 de Apify."""
     existing: dict[str, dict[str, Any]] = {}
     alias_by_pair: dict[tuple[str, str], str] = {}
     offset = 0
-    step = 1000
+    step = 500
     while True:
-        resp = requests.get(
+        resp = _supabase_get_with_retry(
             f"{SUPABASE_URL}/rest/v1/granja_ocupadas",
             headers={**supabase_headers(), "Range-Unit": "items", "Range": f"{offset}-{offset + step - 1}"},
             params={
                 "portal": "eq.solvia",
+                "order": "id.asc",
                 "select": (
                     "idealista_id,url_anuncio,categoria_bien,subtipo_operacion,precio_actual,"
                     "precio_inicial,precio_anterior,bajada_pct,bajada_eur,num_bajadas,price_history,"
@@ -750,7 +791,7 @@ def fetch_existing_solvia() -> tuple[dict[str, dict[str, Any]], dict[tuple[str, 
                     "estado_ocupacion_detalle,nombre_agencia,m2"
                 ),
             },
-            timeout=30,
+            timeout=45,
         )
         if resp.status_code == 416:
             break
@@ -776,11 +817,11 @@ def fetch_solvia_seen() -> dict[str, str]:
     offset = 0
     step = 1000
     while True:
-        resp = requests.get(
+        resp = _supabase_get_with_retry(
             f"{SUPABASE_URL}/rest/v1/solvia_seen",
             headers={**supabase_headers(), "Range-Unit": "items", "Range": f"{offset}-{offset + step - 1}"},
-            params={"select": "idealista_id,status"},
-            timeout=30,
+            params={"select": "idealista_id,status", "order": "idealista_id.asc"},
+            timeout=45,
         )
         if resp.status_code == 416:
             break

@@ -389,16 +389,30 @@ class Web:
             self.ultima = time.monotonic()
 
     def cargar_robots(self) -> str:
-        try:
-            r = self._get(BASE + "/robots.txt")
-        except requests.RequestException as e:
-            raise FalloRed(f"No se pudo leer robots.txt: {e}") from e
-        if r.status_code in (401, 403, 429):
-            raise Bloqueo(f"robots.txt devolvió HTTP {r.status_code}")
-        if r.status_code >= 500:
-            raise FalloRed(f"robots.txt devolvió HTTP {r.status_code}")
-        self.reglas = reglas_robots(r.text if r.status_code == 200 else "")
-        return r.text
+        last_err: Exception | None = None
+        for intento in (1, 2, 3):
+            try:
+                r = self._get(BASE + "/robots.txt")
+            except requests.RequestException as e:
+                last_err = e
+                if intento < 3:
+                    wait_s = 6 * intento
+                    print(f"[WEB][RETRY] robots.txt fallo red (intento {intento}/3), esperando {wait_s}s: {e}", flush=True)
+                    time.sleep(wait_s)
+                    continue
+                raise FalloRed(f"No se pudo leer robots.txt tras 3 intentos: {e}") from e
+            if r.status_code in (401, 403, 429):
+                raise Bloqueo(f"robots.txt devolvió HTTP {r.status_code}")
+            if r.status_code >= 500:
+                if intento < 3:
+                    wait_s = 6 * intento
+                    print(f"[WEB][RETRY] robots.txt HTTP {r.status_code} (intento {intento}/3), esperando {wait_s}s", flush=True)
+                    time.sleep(wait_s)
+                    continue
+                raise FalloRed(f"robots.txt devolvió HTTP {r.status_code}")
+            self.reglas = reglas_robots(r.text if r.status_code == 200 else "")
+            return r.text
+        raise FalloRed(f"No se pudo leer robots.txt: {last_err}")
 
     def get(self, url_or_ruta: str) -> tuple[int, bytes, str]:
         if self.reglas is None:
@@ -411,22 +425,22 @@ class Web:
             url = BASE + ruta
         if not permitido(self.reglas or [], ruta):
             raise Bloqueo(f"robots.txt prohíbe leer {ruta}")
-        for intento in (1, 2):
+        for intento in (1, 2, 3):
             try:
                 r = self._get(url)
             except requests.RequestException as e:
-                if intento == 2:
+                if intento == 3:
                     raise FalloRed(str(e)) from e
-                time.sleep(PAUSA * 2)
+                time.sleep(PAUSA * (intento * 2))
                 continue
             if r.status_code in (401, 403, 429):
                 raise Bloqueo(f"HTTP {r.status_code} en {ruta}")
             if r.status_code == 404:
                 return 404, b"", ""
             if r.status_code >= 500:
-                if intento == 2:
+                if intento == 3:
                     raise FalloRed(f"HTTP {r.status_code} en {ruta}")
-                time.sleep(PAUSA * 2)
+                time.sleep(PAUSA * (intento * 2))
                 continue
             r.encoding = "utf-8"
             low = r.text[:4000].lower()
@@ -837,23 +851,48 @@ def supabase_headers() -> dict[str, str]:
     return headers
 
 
+def _supabase_get_with_retry(url: str, headers: dict[str, str], params: dict[str, str], timeout: int = 45) -> requests.Response:
+    last_err: Exception | None = None
+    for intento in (1, 2, 3, 4):
+        try:
+            resp = requests.get(url, headers=headers, params=params, timeout=timeout)
+        except requests.RequestException as e:
+            last_err = e
+            if intento < 4:
+                wait_s = 3 * intento
+                print(f"[SUPABASE][RETRY] Error red GET (intento {intento}/4), esperando {wait_s}s: {e}", flush=True)
+                time.sleep(wait_s)
+                continue
+            raise
+        if resp.status_code in (429, 500, 502, 503, 504) and intento < 4:
+            wait_s = 4 * intento
+            print(f"[SUPABASE][RETRY] HTTP {resp.status_code} GET (intento {intento}/4), esperando {wait_s}s", flush=True)
+            time.sleep(wait_s)
+            continue
+        return resp
+    if last_err:
+        raise last_err
+    raise RuntimeError("Fallo inesperado en _supabase_get_with_retry")
+
+
 def fetch_existing_aliseda() -> dict[str, dict[str, Any]]:
     existing: dict[str, dict[str, Any]] = {}
     offset = 0
-    step = 1000
+    step = 500
     while True:
-        resp = requests.get(
+        resp = _supabase_get_with_retry(
             f"{SUPABASE_URL}/rest/v1/granja_ocupadas",
             headers={**supabase_headers(), "Range-Unit": "items", "Range": f"{offset}-{offset + step - 1}"},
             params={
                 "portal": "eq.aliseda",
+                "order": "id.asc",
                 "select": (
                     "idealista_id,subtipo_operacion,precio_actual,precio_inicial,precio_anterior,"
                     "bajada_pct,bajada_eur,num_bajadas,price_history,estado,first_seen_at,"
                     "descripcion_completa,referencia_catastral,nombre_agencia"
                 ),
             },
-            timeout=30,
+            timeout=45,
         )
         if resp.status_code == 416:
             break
@@ -874,11 +913,11 @@ def fetch_aliseda_seen() -> dict[str, str]:
     offset = 0
     step = 1000
     while True:
-        resp = requests.get(
+        resp = _supabase_get_with_retry(
             f"{SUPABASE_URL}/rest/v1/aliseda_seen",
             headers={**supabase_headers(), "Range-Unit": "items", "Range": f"{offset}-{offset + step - 1}"},
-            params={"select": "ref,status"},
-            timeout=30,
+            params={"select": "ref,status", "order": "ref.asc"},
+            timeout=45,
         )
         if resp.status_code == 416:
             break

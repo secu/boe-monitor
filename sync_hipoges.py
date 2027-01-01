@@ -248,18 +248,32 @@ class Web:
             self.ultima = time.monotonic()
 
     def cargar_robots(self) -> tuple[int, int]:
-        try:
-            r = self._get(BASE + "/robots.txt")
-        except requests.RequestException as e:
-            raise FalloRed(f"No se pudo leer robots.txt: {e}")
-        if r.status_code in (401, 403, 429):
-            raise Bloqueo(f"robots.txt devolvió HTTP {r.status_code}")
-        if r.status_code >= 500:
-            raise FalloRed(f"robots.txt devolvió HTTP {r.status_code}")
-        if "Incapsula incident" in r.text or "Request unsuccessful" in r.text:
-            raise Bloqueo("Imperva/Incapsula bloqueó robots.txt")
-        self.reglas = reglas_robots(r.text if r.status_code == 200 else "")
-        return r.status_code, len(self.reglas)
+        last_err: Exception | None = None
+        for intento in (1, 2, 3):
+            try:
+                r = self._get(BASE + "/robots.txt")
+            except requests.RequestException as e:
+                last_err = e
+                if intento < 3:
+                    wait_s = 6 * intento
+                    print(f"[WEB][RETRY] robots.txt timeout/red (intento {intento}/3), esperando {wait_s}s: {e}", flush=True)
+                    time.sleep(wait_s)
+                    continue
+                raise FalloRed(f"No se pudo leer robots.txt tras 3 intentos: {e}")
+            if r.status_code in (401, 403, 429):
+                raise Bloqueo(f"robots.txt devolvió HTTP {r.status_code}")
+            if r.status_code >= 500:
+                if intento < 3:
+                    wait_s = 6 * intento
+                    print(f"[WEB][RETRY] robots.txt HTTP {r.status_code} (intento {intento}/3), esperando {wait_s}s", flush=True)
+                    time.sleep(wait_s)
+                    continue
+                raise FalloRed(f"robots.txt devolvió HTTP {r.status_code}")
+            if "Incapsula incident" in r.text or "Request unsuccessful" in r.text:
+                raise Bloqueo("Imperva/Incapsula bloqueó robots.txt")
+            self.reglas = reglas_robots(r.text if r.status_code == 200 else "")
+            return r.status_code, len(self.reglas)
+        raise FalloRed(f"No se pudo leer robots.txt: {last_err}")
 
     def pagina(self, ruta: str) -> tuple[int, str | None]:
         if self.reglas is None:
@@ -267,22 +281,22 @@ class Web:
         assert self.reglas is not None
         if not permitido(self.reglas, ruta):
             raise Bloqueo(f"robots.txt no permite leer {ruta.split('?')[0]}")
-        for intento in (1, 2):
+        for intento in (1, 2, 3):
             try:
                 r = self._get(BASE + ruta)
             except requests.RequestException as e:
-                if intento == 2:
+                if intento == 3:
                     raise FalloRed(str(e))
-                time.sleep(PAUSA * 3)
+                time.sleep(PAUSA * (intento * 2))
                 continue
             if r.status_code in (401, 403, 429):
                 raise Bloqueo(f"{ruta} devolvió HTTP {r.status_code}")
             if r.status_code == 404:
                 return 404, None
             if r.status_code >= 400:
-                if intento == 2:
+                if intento == 3:
                     raise FalloRed(f"{ruta} devolvió HTTP {r.status_code}")
-                time.sleep(PAUSA * 3)
+                time.sleep(PAUSA * (intento * 2))
                 continue
             r.encoding = "utf-8"
             if "Incapsula incident" in r.text or "Request unsuccessful" in r.text:
@@ -293,15 +307,34 @@ class Web:
     def descargar_sitemap(self) -> list[str]:
         if self.reglas is None:
             self.cargar_robots()
-        r = self._get(BASE + "/activo_es_sitemap.xml")
-        if r.status_code in (401, 403, 429):
-            raise Bloqueo(f"activo_es_sitemap.xml devolvió HTTP {r.status_code}")
-        if r.status_code != 200:
-            raise FalloRed(f"activo_es_sitemap.xml devolvió HTTP {r.status_code}")
-        if "Incapsula incident" in r.text or "Request unsuccessful" in r.text:
-            raise Bloqueo("Imperva/Incapsula bloqueó activo_es_sitemap.xml")
-        refs = [m.group(1).upper() for m in RE_REF.finditer(r.text)]
-        return list(dict.fromkeys(refs))
+        last_err: Exception | None = None
+        for intento in (1, 2, 3):
+            try:
+                r = self._get(BASE + "/activo_es_sitemap.xml")
+            except requests.RequestException as e:
+                last_err = e
+                if intento < 3:
+                    wait_s = 8 * intento
+                    print(f"[WEB][RETRY] sitemap timeout/red (intento {intento}/3), esperando {wait_s}s: {e}", flush=True)
+                    time.sleep(wait_s)
+                    continue
+                raise FalloRed(f"activo_es_sitemap.xml falló tras 3 intentos: {e}")
+            if r.status_code in (401, 403, 429):
+                raise Bloqueo(f"activo_es_sitemap.xml devolvió HTTP {r.status_code}")
+            if r.status_code >= 500:
+                if intento < 3:
+                    wait_s = 8 * intento
+                    print(f"[WEB][RETRY] sitemap HTTP {r.status_code} (intento {intento}/3), esperando {wait_s}s", flush=True)
+                    time.sleep(wait_s)
+                    continue
+                raise FalloRed(f"activo_es_sitemap.xml devolvió HTTP {r.status_code}")
+            if r.status_code != 200:
+                raise FalloRed(f"activo_es_sitemap.xml devolvió HTTP {r.status_code}")
+            if "Incapsula incident" in r.text or "Request unsuccessful" in r.text:
+                raise Bloqueo("Imperva/Incapsula bloqueó activo_es_sitemap.xml")
+            refs = [m.group(1).upper() for m in RE_REF.finditer(r.text)]
+            return list(dict.fromkeys(refs))
+        raise FalloRed(f"No se pudo descargar sitemap: {last_err}")
 
 
 # ── Parsers HTML de Hipoges ──────────────────────────────────────────────────
@@ -753,16 +786,41 @@ def barrer_slug(
 
 # ── Supabase helpers (lectura caché + geocoding + upsert + dedup + log) ─────
 
+def _supabase_get_with_retry(url: str, headers: dict[str, str], params: dict[str, str], timeout: int = 45) -> requests.Response:
+    last_err: Exception | None = None
+    for intento in (1, 2, 3, 4):
+        try:
+            resp = requests.get(url, headers=headers, params=params, timeout=timeout)
+        except requests.RequestException as e:
+            last_err = e
+            if intento < 4:
+                wait_s = 3 * intento
+                print(f"[SUPABASE][RETRY] Error red GET (intento {intento}/4), esperando {wait_s}s: {e}", flush=True)
+                time.sleep(wait_s)
+                continue
+            raise
+        if resp.status_code in (429, 500, 502, 503, 504) and intento < 4:
+            wait_s = 4 * intento
+            print(f"[SUPABASE][RETRY] HTTP {resp.status_code} GET (intento {intento}/4), esperando {wait_s}s", flush=True)
+            time.sleep(wait_s)
+            continue
+        return resp
+    if last_err:
+        raise last_err
+    raise RuntimeError("Fallo inesperado en _supabase_get_with_retry")
+
+
 def fetch_existing_hipoges() -> dict[str, dict[str, Any]]:
     existing: dict[str, dict[str, Any]] = {}
     offset = 0
-    step = 1000
+    step = 500
     while True:
-        resp = requests.get(
+        resp = _supabase_get_with_retry(
             f"{SUPABASE_URL}/rest/v1/granja_ocupadas",
             headers={**supabase_headers(), "Range-Unit": "items", "Range": f"{offset}-{offset + step - 1}"},
             params={
                 "portal": "eq.hipoges",
+                "order": "id.asc",
                 "select": (
                     "idealista_id,subtipo_operacion,precio_actual,precio_inicial,precio_anterior,"
                     "bajada_pct,bajada_eur,num_bajadas,price_history,estado,first_seen_at,"
@@ -770,7 +828,7 @@ def fetch_existing_hipoges() -> dict[str, dict[str, Any]]:
                     "resumen_clave,descripcion_completa,es_proindiviso,es_vpo,estado_ocupacion_detalle"
                 ),
             },
-            timeout=30,
+            timeout=45,
         )
         if resp.status_code == 416:
             break
